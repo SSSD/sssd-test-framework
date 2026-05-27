@@ -8,6 +8,7 @@ import time
 from typing import TYPE_CHECKING
 
 from pytest_mh import MultihostHost, MultihostUtility
+from pytest_mh.conn import ProcessResult
 
 from ..misc import retry
 from ..misc.globals import scauto_path
@@ -30,7 +31,15 @@ class GDM(MultihostUtility[MultihostHost]):
         super().__init__(host)
         self.init_completed = False
 
-        self.cmd = [scauto_path, "--verbose", "debug", "gui", "--wait-time", "1", "--no-screenshot"]
+        self.cmd = [
+            scauto_path,
+            "--verbose",
+            "debug",
+            "gui",
+            "--wait-time",
+            "1",
+            "--no-screenshot",
+        ]
 
     def teardown(self):
         if self.init_completed:
@@ -44,22 +53,38 @@ class GDM(MultihostUtility[MultihostHost]):
             self.host.conn.exec([*self.cmd, "init"])
             self.init_completed = True
 
-    def assert_text(self, word: str) -> bool:
+    def assert_text(self, word: str) -> None:
+        """
+        Run scauto gui assert-text
+
+        :param word: Single word in string format to search for in screen capture.
+        :type word: str
+        """
+        if self.assert_text_with_output(word).rc != 0:
+            raise AssertionError(f"Unable to find {word} on screen")
+
+    def assert_text_with_output(self, word: str) -> ProcessResult:
         """
         Run scauto gui assert-text
 
         :param word: Single word in string format to search for in screen capture.
         :type word: str
         :return: Result of searching for string.
-        :rtype: bool
+        :rtype: ProcessResult
         """
         if not self.init_completed:
             self.init()
 
-        result = self.host.conn.exec([*self.cmd, "assert-text", word], raise_on_error=False)
-        if result.rc != 0:
-            self.logger.warn(f"Unable to find text ({word}) on screen")
-        return result.rc == 0
+        result = None
+        for _ in range(1, 4):
+            result = self.host.conn.exec([*self.cmd, "assert-text", word], raise_on_error=False)
+            if result.rc == 0:
+                break
+            time.sleep(1)
+
+        assert result is not None, "result should never be None"
+
+        return result
 
     @retry(max_retries=3, delay=1, on=AssertionError)
     def click_on(self, word: str) -> None:
@@ -117,11 +142,14 @@ class GDM(MultihostUtility[MultihostHost]):
         :param client: Client role object to read log
         :type client: Client role
         """
-        result = client.journald.journalctl(
-            grep="Opening and taking control of.*card", unit=None, since="5 seconds ago"
-        )
-        if result.rc != 0:
+        result = client.journald.journalctl(grep=None, unit=None, since="5 seconds ago")
+
+        checks = ["Opening and taking control of.*card", "Adding device.*card"]
+        pattern = "|".join(checks)
+        if not re.search(pattern, result.stdout):
             raise AssertionError("Unable to see gnome-shell take control of video card")
+
+        time.sleep(2)
 
     def check_home_screen(self) -> bool:
         """
