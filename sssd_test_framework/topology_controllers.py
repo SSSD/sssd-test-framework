@@ -33,6 +33,22 @@ __all__ = [
 ]
 
 
+def _set_client_hostname(client: ClientHost, domain: str) -> None:
+    """
+    Helper function to set client hostname consistently across topology controllers
+    """
+    short_hostname = client.conn.run("hostname").stdout.split(".")[0].strip()
+    hostname = f"{short_hostname}.{domain}"
+    client.fs.backup("/etc/hostname")
+    client.fs.backup("/etc/hosts")
+    client.conn.run(f"echo {hostname} > /etc/hostname")
+    client.fs.write("/etc/hosts", client.fs.read("/etc/hosts").replace("client.test", hostname))
+
+    # Change client hostname to match the domain
+    client.logger.info(f"Changing hostname to {hostname}")
+    client.conn.run(f"hostname {hostname}")
+
+
 class ProvisionedBackupTopologyController(BackupTopologyController[SSSDMultihostConfig]):
     """
     Provide basic restore functionality for topologies.
@@ -69,7 +85,17 @@ class ProvisionedBackupTopologyController(BackupTopologyController[SSSDMultihost
 
     def join_domain(self, client: ClientHost, provider: IPAHost | ADHost | SambaHost):
         """
-        Helper method for joining domains
+        Helper method for joining domains that are not already provisioned.  In some CI
+        environments, the domain may already be joined before tests run.  These cases
+        should be handled by the provisioned checks that run before the join_domain that
+        like this:
+
+            if self.provisioned:
+                self.logger.info(f"Topology '{self.name}' is already provisioned")
+                return
+
+        And this is handled in the mhc.yaml config file under the "provisioned_topologies"
+        section.
         """
         client.fs.backup("/etc/krb5.conf")
         client.fs.backup("/etc/krb5.keytab")
@@ -104,9 +130,21 @@ class ProvisionedBackupTopologyController(BackupTopologyController[SSSDMultihost
             self.logger.info(f"Running realm join failed with:\n{result.stdout}\n{result.stderr}")
             self.logger.info("Trying uninstall and join again.")
             if isinstance(provider, (IPAHost)):
-                client.conn.exec(["ipa-client-install", "--uninstall", "-U"])
+                uninstall_cmd = ["ipa-client-install", "--uninstall", "-U"]
+                uninstall_input = None
+                cmd_desc = "ipa-client-install --uninstall"
             else:
-                client.conn.exec(["realm", "leave", "--unattended", provider.domain], input=provider.adminpw)
+                uninstall_cmd = ["realm", "leave", "--unattended", provider.domain]
+                uninstall_input = provider.adminpw
+                cmd_desc = "realm leave"
+
+            result = client.conn.exec(uninstall_cmd, input=uninstall_input, raise_on_error=False)
+            if result.rc != 0:
+                self.logger.info(f"Running {cmd_desc} failed with:\n{result.stdout}\n{result.stderr}")
+                self.logger.info("Removing sssd.conf now")
+                client.fs.backup("/etc/sssd/sssd.conf")
+                client.fs.rm("/etc/sssd/sssd.conf")
+
             client.conn.exec(["realm", "join", provider.domain], input=provider.adminpw)
 
         if isinstance(provider, (ADHost)):
@@ -241,16 +279,8 @@ class IPATopologyController(ProvisionedBackupTopologyController):
 
     @BackupTopologyController.restore_vanilla_on_error
     def topology_setup(self, client: ClientHost, ipa: IPAHost) -> None:
-        short_hostname = client.conn.run("hostname").stdout.split(".")[0].strip()
-        hostname = f"{short_hostname}.{ipa.domain}"
-        client.fs.backup("/etc/hostname")
-        client.fs.backup("/etc/hosts")
-        client.conn.run(f"echo {hostname} > /etc/hostname")
-        client.fs.write("/etc/hosts", client.fs.read("/etc/hosts").replace("client.test", hostname))
 
-        # Change client hostname to match the domain
-        self.logger.info(f"Changing hostname to {hostname}")
-        client.conn.run(f"hostname {hostname}")
+        _set_client_hostname(client, ipa.domain)
 
         client.fs.backup("/etc/resolv.conf")
 
@@ -277,14 +307,7 @@ class ADTopologyController(ProvisionedBackupTopologyController):
 
     @BackupTopologyController.restore_vanilla_on_error
     def topology_setup(self, client: ClientHost, provider: ADHost | SambaHost) -> None:
-        short_hostname = client.conn.run("hostname").stdout.split(".")[0].strip()
-        hostname = f"{short_hostname}.{provider.domain}"
-        client.fs.backup("/etc/hostname")
-        client.conn.run(f"echo {hostname} > /etc/hostname")
-
-        # Change client hostname to match the domain
-        self.logger.info(f"Changing hostname to {hostname}")
-        client.conn.run(f"hostname {hostname}")
+        _set_client_hostname(client, provider.domain)
 
         # Workaround, downstream CI resets resolv.conf pointing to invalid servers.
         if isinstance(provider, SambaHost):
@@ -359,14 +382,7 @@ class IPATrustADTopologyController(ProvisionedBackupTopologyController):
 
     @BackupTopologyController.restore_vanilla_on_error
     def topology_setup(self, client: ClientHost, ipa: IPAHost, trusted: ADHost | SambaHost) -> None:
-        short_hostname = client.conn.run("hostname").stdout.split(".")[0].strip()
-        hostname = f"{short_hostname}.{ipa.domain}"
-        client.fs.backup("/etc/hostname")
-        client.conn.run(f"echo {hostname} > /etc/hostname")
-
-        # Change client hostname to match the domain
-        self.logger.info(f"Changing hostname to {hostname}")
-        client.conn.run(f"hostname {hostname}")
+        _set_client_hostname(client, ipa.domain)
 
         if self.provisioned:
             self.logger.info(f"Topology '{self.name}' is already provisioned")
@@ -417,6 +433,18 @@ class KeycloakTopologyController(ProvisionedBackupTopologyController):
 
         # Create an IdP client
         keycloak.kclogin()
+
+        # First delete client if it exists
+        result = keycloak.conn.run(
+            "/opt/keycloak/bin/kcadm.sh get clients -q clientId=myclient --fields=id|jq -r '.[0].id'",
+            raise_on_error=False,
+        )
+        # Strip all whitespace then check if the returned string looks like a UUID
+        client_id = "".join(result.stdout.split())
+        if re.search(r"^[0-9a-f]{8}-[0-9a-f]{4}", client_id, re.IGNORECASE):
+            self.logger.info("Keycloak already has a client named myclient. Removing.")
+            keycloak.conn.run(f"/opt/keycloak/bin/kcadm.sh delete clients/{client_id}")
+
         keycloak.conn.run(
             "/opt/keycloak/bin/kcadm.sh create clients -r master "
             '-b \'{"clientId": "myclient", "clientAuthenticatorType": "client-secret", '
@@ -451,12 +479,7 @@ class GDMTopologyController(ProvisionedBackupTopologyController):
 
     @BackupTopologyController.restore_vanilla_on_error
     def topology_setup(self, client: ClientHost, ipa: IPAHost, keycloak: KeycloakHost) -> None:
-        short_hostname = client.conn.run("hostname").stdout.split(".")[0].strip()
-        hostname = f"{short_hostname}.{keycloak.domain}"
-
-        # Change client hostname to match the domain
-        self.logger.info(f"Changing hostname to {hostname}")
-        client.conn.run(f"hostname {hostname}")
+        _set_client_hostname(client, ipa.domain)
 
         if "gdm" not in client.features or not client.features["gdm"]:
             self.logger.info(f"Topology '{self.name}' setup skipped because gdm feature not found on client")
@@ -473,6 +496,18 @@ class GDMTopologyController(ProvisionedBackupTopologyController):
 
         # Create an IdP client
         keycloak.kclogin()
+
+        # First delete client if it exists
+        result = keycloak.conn.run(
+            "/opt/keycloak/bin/kcadm.sh get clients -q clientId=ipa_oidc_client --fields=id|jq -r '.[0].id'",
+            raise_on_error=False,
+        )
+        # Strip all whitespace then check if the returned string looks like a UUID
+        client_id = "".join(result.stdout.split())
+        if re.search(r"^[0-9a-f]{8}-[0-9a-f]{4}", client_id, re.IGNORECASE):
+            self.logger.info("Keycloak already has a client named ipa_oidc_client. Removing.")
+            keycloak.conn.run(f"/opt/keycloak/bin/kcadm.sh delete clients/{client_id}")
+
         keycloak.conn.run(
             "/opt/keycloak/bin/kcadm.sh create clients -r master "
             '-b \'{"clientId": "ipa_oidc_client", "clientAuthenticatorType": "client-secret", '
@@ -483,6 +518,13 @@ class GDMTopologyController(ProvisionedBackupTopologyController):
         )
 
         ipa.kinit()
+
+        # Check if IPA entry for Keycloak already exists and delete
+        result = ipa.conn.run("ipa idp-show keycloak", raise_on_error=False)
+        if result.rc == 0:
+            self.logger.info("IPA already enrolled in keycloak. Removing.")
+            ipa.conn.run("ipa idp-del keycloak")
+
         ipa.conn.run(
             f"ipa idp-add keycloak --provider keycloak --base-url {keycloak.hostname}:8443/auth "
             "--org master --client-id ipa_oidc_client --secret",
