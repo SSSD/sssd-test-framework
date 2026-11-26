@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from pathlib import PurePosixPath
 from typing import Any
@@ -93,6 +94,77 @@ class KeycloakHost(BaseDomainHost, BaseLinuxHost):
                 time.sleep(2)
             else:
                 break
+
+    def create_client(self, client_id: str, secret: str = "ClientSecret123") -> str:
+        """
+        Create a confidential Keycloak IdP client.
+
+        The client is created with the OAuth 2.0 device authorization grant
+        enabled. The ``kc-admin-api`` client scope is assigned when it exists
+        and the client's service account is granted the roles required to search
+        users and groups through the Keycloak REST API.
+
+        .. note::
+
+            This assumes an authenticated kcadm session is already active (see
+            :meth:`kclogin`).
+
+        :param client_id: Client id (``clientId``) to create.
+        :type client_id: str
+        :param secret: Client secret, defaults to ``"ClientSecret123"``.
+        :type secret: str
+        :return: Internal id (uuid) of the created client.
+        :rtype: str
+        """
+        # First delete client if it exists
+        result = self.conn.run(
+            f"/opt/keycloak/bin/kcadm.sh get clients -q clientId={client_id} --fields=id|jq -r '.[0].id'",
+            raise_on_error=False,
+        )
+        # Strip all whitespace then check if the returned string looks like a UUID
+        client_id_num = "".join(result.stdout.split())
+        if re.search(r"^[0-9a-f]{8}-[0-9a-f]{4}", client_id_num, re.IGNORECASE):
+            self.logger.info(f"Keycloak already has a client named {client_id}. Removing.")
+            self.conn.run(f"/opt/keycloak/bin/kcadm.sh delete clients/{client_id_num}")
+
+        result = self.conn.run(
+            "/opt/keycloak/bin/kcadm.sh create clients -i -r master "
+            f'-b \'{{"clientId": "{client_id}", "clientAuthenticatorType": "client-secret", '
+            f'"secret": "{secret}", "serviceAccountsEnabled": true, '
+            f'"attributes": {{"oauth2.device.authorization.grant.enabled": "true"}}}}\' '
+        )
+
+        # Newer versions of Keycloak require the scope "kc-admin-api" to allow
+        # access to the REST API for user and group searches. It is not set by
+        # default and we set it if it is available.
+        kc_admin_api_id = self.conn.run(
+            "/opt/keycloak/bin/kcadm.sh get -r master "
+            "client-scopes --fields id,name |jq -r '.[]|select(.name==\"kc-admin-api\")|.id'"
+        )
+        if kc_admin_api_id.stdout and result.stdout:
+            self.conn.run(
+                "/opt/keycloak/bin/kcadm.sh update -r master "
+                f"clients/{result.stdout.strip()}/default-client-scopes/{kc_admin_api_id.stdout.strip()}"
+            )
+
+        self.conn.run(
+            "/opt/keycloak/bin/kcadm.sh add-roles -r master "
+            f"--cclientid account --rolename view-groups --uusername service-account-{client_id}"
+        )
+        self.conn.run(
+            "/opt/keycloak/bin/kcadm.sh add-roles -r master "
+            f"--cclientid master-realm --rolename view-users --uusername service-account-{client_id}"
+        )
+        self.conn.run(
+            "/opt/keycloak/bin/kcadm.sh add-roles -r master "
+            f"--cclientid master-realm --rolename query-users --uusername service-account-{client_id}"
+        )
+        self.conn.run(
+            "/opt/keycloak/bin/kcadm.sh add-roles -r master "
+            f"--cclientid master-realm --rolename query-groups --uusername service-account-{client_id}"
+        )
+
+        return result.stdout.strip()
 
     def start(self) -> None:
         self.svc.start("keycloak.service")
