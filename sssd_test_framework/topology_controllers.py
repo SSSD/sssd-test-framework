@@ -367,28 +367,7 @@ class KeycloakTopologyController(ProvisionedBackupTopologyController):
 
         # Create an IdP client
         keycloak.kclogin()
-        keycloak.conn.run(
-            "/opt/keycloak/bin/kcadm.sh create clients -r master "
-            '-b \'{"clientId": "myclient", "clientAuthenticatorType": "client-secret", '
-            '"secret": "ClientSecret123", "serviceAccountsEnabled": true, '
-            '"attributes": {"oauth2.device.authorization.grant.enabled": "true"}}\' '
-        )
-        keycloak.conn.run(
-            "/opt/keycloak/bin/kcadm.sh add-roles -r master "
-            "--cclientid account --rolename view-groups --uusername service-account-myclient"
-        )
-        keycloak.conn.run(
-            "/opt/keycloak/bin/kcadm.sh add-roles -r master "
-            "--cclientid master-realm --rolename view-users --uusername service-account-myclient"
-        )
-        keycloak.conn.run(
-            "/opt/keycloak/bin/kcadm.sh add-roles -r master "
-            "--cclientid master-realm --rolename query-users --uusername service-account-myclient"
-        )
-        keycloak.conn.run(
-            "/opt/keycloak/bin/kcadm.sh add-roles -r master "
-            "--cclientid master-realm --rolename query-groups --uusername service-account-myclient"
-        )
+        keycloak.create_client("myclient", "ClientSecret123")
 
         # Backup so we can restore to this state after each test
         super().topology_setup()
@@ -423,14 +402,7 @@ class GDMTopologyController(ProvisionedBackupTopologyController):
 
         # Create an IdP client
         keycloak.kclogin()
-        keycloak.conn.run(
-            "/opt/keycloak/bin/kcadm.sh create clients -r master "
-            '-b \'{"clientId": "ipa_oidc_client", "clientAuthenticatorType": "client-secret", '
-            '"secret": "IPA_Secret123", "serviceAccountsEnabled": true, '
-            '"redirectUris" : [ "https://ipa-ca.ipa.test/ipa/idp/*" ], '
-            '"webOrigins" : [ "https://ipa-ca.ipa.test" ],'
-            '"attributes": {"oauth2.device.authorization.grant.enabled": "true"}}\' '
-        )
+        keycloak.create_client("ipa_oidc_client", "IPA_Secret123")
 
         ipa.kinit()
         ipa.conn.run(
