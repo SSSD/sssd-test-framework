@@ -4110,18 +4110,27 @@ class IPAHBAC(IPAObject):
         self,
         *,
         users: list[str] | str | None = None,
+        groups: list[str] | str | None = None,
         hosts: list[str] | str | None = None,
+        hostgroups: list[str] | str | None = None,
         services: list[str] | str | None = None,
+        servicegroups: list[str] | str | None = None,
     ) -> IPAHBAC:
         """
-        Remove users, hosts, and/or services from HBAC rule.
+        Remove users, groups, hosts, host groups, services and service groups from HBAC rule.
 
         :param users: Users to remove.
         :type users: list[str] | str | None, default to None
+        :param groups: Groups to remove.
+        :type groups: list[str] | str | None, default to None
         :param hosts: Hosts to remove.
         :type hosts: list[str] | str | None, default to None
+        :param hostgroups: Host groups to remove.
+        :type hostgroups: list[str] | str | None, default to None
         :param services: Services to remove.
         :type services: list[str] | str | None, default to None
+        :param servicegroups: Service groups to remove.
+        :type servicegroups: list[str] | str | None, default to None
         :return: Self.
         :rtype: IPAHBAC
         """
@@ -4129,21 +4138,26 @@ class IPAHBAC(IPAObject):
 
         for items, item_type, item_option in [
             (users, "user", "users"),
+            (groups, "user", "groups"),
             (hosts, "host", "hosts"),
+            (hostgroups, "host", "hostgroups"),
             (services, "service", "hbacsvcs"),
+            (servicegroups, "service", "hbacsvcgroups"),
         ]:
             if items is None:
                 continue
 
-            items_list = [items] if isinstance(items, str) else items
+            items = [items] if isinstance(items, str) else items
+            if not items:
+                raise ValueError(f"{item_option} must be None or a non-empty str / list[str]!")
 
-            for item in items_list:
-                try:
-                    self.role.host.conn.exec(
-                        ["ipa", f"hbacrule-remove-{item_type}", self.name, f"--{item_option}={item}"]
-                    )
-                except Exception as e:
-                    errors.append(f"Failed to remove {item_type} '{item}': {e}")
+            args = [f"--{item_option}={item}" for item in items]
+
+            try:
+                self.role.host.conn.exec(["ipa", f"hbacrule-remove-{item_type}", self.name, *args])
+            except Exception as e:
+                failed = ", ".join(items)
+                errors.append(f'Failed to remove {item_option} "{failed}": {e}')
 
         if errors:
             error_message = "Errors occurred while removing members:\n" + "\n".join(errors)
