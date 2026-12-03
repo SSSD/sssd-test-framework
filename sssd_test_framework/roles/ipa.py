@@ -4127,22 +4127,23 @@ class IPAHBAC(IPAObject):
         """
         errors = []
 
-        def remove_items(item_type: str, items):
+        for items, item_type, item_option in [
+            (users, "user", "users"),
+            (hosts, "host", "hosts"),
+            (services, "service", "hbacsvcs"),
+        ]:
+            if items is None:
+                continue
+
             items_list = [items] if isinstance(items, str) else items
+
             for item in items_list:
                 try:
                     self.role.host.conn.exec(
-                        ["ipa", f"hbacrule-remove-{item_type}", self.name, f"--{item_type}={item}"]
+                        ["ipa", f"hbacrule-remove-{item_type}", self.name, f"--{item_option}={item}"]
                     )
                 except Exception as e:
-                    errors.append(f"Failed to remove {item_type[:-1]} '{item}': {e}")
-
-        if users:
-            remove_items("users", users)
-        if hosts:
-            remove_items("hosts", hosts)
-        if services:
-            remove_items("services", services)
+                    errors.append(f"Failed to remove {item_type} '{item}': {e}")
 
         if errors:
             error_message = "Errors occurred while removing members:\n" + "\n".join(errors)
