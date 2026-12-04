@@ -568,11 +568,11 @@ class BigLDAPTopologyController(ProvisionedBackupTopologyController):
 
     @BackupTopologyController.restore_vanilla_on_error
     def topology_setup(self, client: ClientHost, ldap: LDAPHost) -> None:
+        super().topology_setup()
+
         ldap.stop()
         ldap.conn.run("dsctl `dsctl -l` bak2db largedata")
         ldap.start()
-
-        super().topology_setup()
 
     def topology_teardown(self, client: ClientHost, ldap: LDAPHost) -> None:
         try:
