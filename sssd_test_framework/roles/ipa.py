@@ -7,6 +7,7 @@ import re
 import shlex
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from itertools import groupby
 from textwrap import dedent
 from typing import Any, Optional
@@ -961,7 +962,8 @@ class IPAUser(IPAObject, GenericUser):
         }
 
         if not require_password_reset:
-            attrs["password-expiration"] = (self.cli.option.VALUE, "20370101120000Z")
+            expire_time = (datetime.now(timezone.utc) + timedelta(days=89)).strftime("%Y%m%d%H%M%SZ")
+            attrs["password-expiration"] = (self.cli.option.VALUE, expire_time)
 
         self._add(attrs, input=password or None)
         return self
@@ -1063,7 +1065,8 @@ class IPAUser(IPAObject, GenericUser):
         """
         pwinput = f"{password}\n{password}"
         self.role.host.conn.run(f"ipa passwd {self.name}", input=pwinput)
-        self.expire("20370101120000Z")
+        expire_time = (datetime.now(timezone.utc) + timedelta(days=89)).strftime("%Y%m%d%H%M%SZ")
+        self.expire(expire_time)
 
         return self
 
