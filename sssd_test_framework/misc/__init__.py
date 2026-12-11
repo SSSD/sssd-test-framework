@@ -184,7 +184,8 @@ RetType = TypeVar("RetType")
 
 def seconds_to_timespan(seconds: int) -> str:
     """
-    Convert seconds to powershell timespan format, 'Days:Hours:Minutes:Seconds:Fractions'.
+    Convert seconds to PowerShell ``[TimeSpan]`` format ``d.hh:mm:ss``,
+    ``hh:mm:ss`` when the value is below one day.
 
     :param seconds: Seconds.
     :type seconds: int
@@ -195,7 +196,10 @@ def seconds_to_timespan(seconds: int) -> str:
     h, m = divmod(m, 60)
     d, h = divmod(h, 24)
 
-    return f"{d:02d}:{h:02d}:{m:02d}:{s:02d}:00"
+    if d > 0:
+        return f"{d:02d}.{h:02d}:{m:02d}:{s:02d}"
+
+    return f"{h:02d}:{m:02d}:{s:02d}"
 
 
 def ip_to_ptr(ip_address: str, prefixlen: int | None = None) -> str:

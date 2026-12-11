@@ -2443,7 +2443,12 @@ class ADPasswordPolicy(GenericPasswordPolicy):
 
         Implements :meth:`GenericPasswordPolicy.lockout`.
 
-        :param duration: Duration of lockout in seconds.
+        The observation window is set to the lockout duration: idm-ci leaves it
+        at 00:00:00, in which case consecutive bad passwords do not accumulate
+        in badPwdCount and the account never locks.
+
+        :param duration: Duration of lockout in seconds, also used as the
+            observation window.
         :type duration: int
         :param attempts: Number of login attempts.
         :type attempts: int
@@ -2454,6 +2459,7 @@ class ADPasswordPolicy(GenericPasswordPolicy):
             "Identity": (self.cli.option.VALUE, self.role.domain),
             "LockoutDuration": (self.cli.option.VALUE, seconds_to_timespan(duration)),
             "LockoutThreshold": (self.cli.option.VALUE, str(attempts)),
+            "LockoutObservationWindow": (self.cli.option.VALUE, seconds_to_timespan(duration)),
         }
         self.role.host.conn.run(self.cli.command("Set-ADDefaultDomainPasswordPolicy", args))
 
