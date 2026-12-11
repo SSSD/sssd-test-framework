@@ -2823,6 +2823,8 @@ class IPAPasswordPolicy(IPAObject, GenericPasswordPolicy):
         attrs: CLIBuilderArgs = {
             "lockouttime": (self.cli.option.VALUE, str(duration)),
             "maxfail": (self.cli.option.VALUE, str(attempts)),
+            # Required by pwpolicy-add when the group policy does not exist yet.
+            "priority": (self.cli.option.VALUE, 1),
         }
         self._apply_attrs(attrs)
         return self
