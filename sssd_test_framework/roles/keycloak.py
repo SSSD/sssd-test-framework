@@ -407,29 +407,14 @@ class KeycloakIdpClient(KeycloakObject):
         """
         super().__init__(role, name)
 
-    def add(self, *, client_secret: str | None = "ClientSecret123") -> None:
-        self.host.conn.run(
-            f"/opt/keycloak/bin/kcadm.sh create clients -r master "
-            f'-b \'{{"clientId": "{self.name}", "clientAuthenticatorType": "client-secret", '
-            f'"secret": "{client_secret}", "serviceAccountsEnabled": true, '
-            f'"attributes": {{"oauth2.device.authorization.grant.enabled": "true"}}}}\' '
-        )
-        self.host.conn.run(
-            f"/opt/keycloak/bin/kcadm.sh add-roles -r master "
-            f"--cclientid account --rolename view-groups --uusername service-account-{self.name}"
-        )
-        self.host.conn.run(
-            f"/opt/keycloak/bin/kcadm.sh add-roles -r master "
-            f"--cclientid master-realm --rolename view-users --uusername service-account-{self.name}"
-        )
-        self.host.conn.run(
-            f"/opt/keycloak/bin/kcadm.sh add-roles -r master "
-            f"--cclientid master-realm --rolename query-users --uusername service-account-{self.name}"
-        )
-        self.host.conn.run(
-            f"/opt/keycloak/bin/kcadm.sh add-roles -r master "
-            f"--cclientid master-realm --rolename query-groups --uusername service-account-{self.name}"
-        )
+    def add(self, *, client_secret: str = "ClientSecret123") -> None:
+        """
+        Add Keycloak client object
+
+        :param client_secret: Secret for client, defaults to "ClientSecret123"
+        :type role: string, optional
+        """
+        self.host.create_client(self.name, client_secret)
 
     def get(self) -> dict[str, list[str]]:
         """
@@ -453,3 +438,31 @@ class KeycloakIdpClient(KeycloakObject):
         self.id = out["id"][0]
 
         return out
+
+    def add_client_scope(self, scope_name: str) -> bool:
+        """
+        Assign a default client scope to this client, but only if that client
+        scope exists in the realm.
+
+        Some scopes (e.g. "kc-admin-api") exist only on newer Keycloak versions
+        yet are advertised in the OIDC discovery document's 'scopes_supported'.
+        oidc_child requests every supported scope during the device-code flow, so
+        a client used for that flow must be assigned such a scope when it exists.
+        On versions where the scope is absent this is a no-op.
+
+        :param scope_name: Name of the client scope to assign.
+        :type scope_name: str
+        :return: True if the scope existed and was assigned, False otherwise.
+        :rtype: bool
+        """
+        scope_id = self.host.conn.run(
+            "/opt/keycloak/bin/kcadm.sh get -r master "
+            f"client-scopes --fields id,name |jq -r '.[]|select(.name==\"{scope_name}\")|.id'"
+        )
+        if scope_id.stdout and self.get():
+            self.host.conn.run(
+                "/opt/keycloak/bin/kcadm.sh update -r master "
+                f"clients/{self.id}/default-client-scopes/{scope_id.stdout.strip()}"
+            )
+            return True
+        return False
