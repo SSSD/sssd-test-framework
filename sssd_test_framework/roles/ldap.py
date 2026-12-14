@@ -276,6 +276,7 @@ class LDAP(BaseLinuxLDAPRole[LDAPHost]):
             pass
 
         self.host.extra_naming_contexts.add(suffix)
+        self.host.extra_naming_backends[suffix] = be_name
         return suffix
 
     def remove_extra_naming_context(self, suffix: str = "dc=other,dc=test", be_name: str = "otherRoot") -> None:
@@ -289,6 +290,7 @@ class LDAP(BaseLinuxLDAPRole[LDAPHost]):
         """
         self._delete_backend_and_mapping_tree(suffix, be_name)
         self.host.extra_naming_contexts.discard(suffix)
+        self.host.extra_naming_backends.pop(suffix, None)
 
     @contextmanager
     def extra_naming_context(
