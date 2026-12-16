@@ -122,8 +122,14 @@ class ChronyUtils(MultihostUtility[MultihostHost]):
         backwards``) and break later ``journalctl --since`` asserts.
         """
         self.host.conn.run("chronyc -a online 2>&1", raise_on_error=False)
-        # waitsync: max-tries, max-correction (seconds). Soft-fail if chrony is slow.
-        self.host.conn.run("chronyc waitsync 30 1.0 2>&1", raise_on_error=False)
+        # Cap waitsync: default interval (10s) * 30 tries ~= 300s hits the SSH
+        # process timeout even with raise_on_error=False. Offline undo already
+        # restored the clock; this is only a best-effort small NTP correction.
+        # waitsync args: max-tries, max-correction, max-skew, interval.
+        self.host.conn.run(
+            "timeout 15 chronyc waitsync 3 5.0 0 2 2>&1 || true",
+            raise_on_error=False,
+        )
 
     @contextmanager
     def time_skew(self, seconds: int) -> Generator[None, None, None]:
