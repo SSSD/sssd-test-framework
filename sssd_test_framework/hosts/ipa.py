@@ -151,6 +151,12 @@ class IPAHost(BaseDomainHost, BaseLinuxHost):
                 systemctl stop dirsrv.target
                 backup /etc/dirsrv "$path/dirsrv-etc"
                 backup /var/lib/dirsrv "$path/dirsrv-lib"
+
+                # BDB mmap files may live outside /var/lib/dirsrv and hold newer pages.
+                for directory in /dev/shm/slapd-*; do
+                    backup "$directory" "$path/$(basename "$directory")"
+                done
+
                 systemctl start dirsrv.target
 
                 backup /etc/krb5.conf "$path/krb5.conf"
@@ -197,6 +203,16 @@ class IPAHost(BaseDomainHost, BaseLinuxHost):
                 set -e
 
                 systemctl stop dirsrv.target
+
+                # Restore the BDB mmap files from the same snapshot as the database.
+                # Dropping them can lose pages that have not reached the database files.
+                rm --force --recursive /dev/shm/slapd-*
+                for directory in "{backup_path}"/slapd-*; do
+                    if [ -d "$directory" ]; then
+                        restore "$directory" "/dev/shm/$(basename "$directory")"
+                    fi
+                done
+
                 restore "{backup_path}/dirsrv-etc" /etc/dirsrv
                 restore "{backup_path}/dirsrv-lib" /var/lib/dirsrv
                 systemctl start dirsrv.target
