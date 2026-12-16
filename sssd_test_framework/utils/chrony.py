@@ -25,6 +25,10 @@ class ChronyUtils(MultihostUtility[MultihostHost]):
     via :func:`pytest.skip`. If ``settime`` fails after that, :exc:`RuntimeError`
     is raised.
 
+    Restore undoes the same offset while chrony stays offline, then re-enables NTP
+    without a one-shot ``chronyd -q`` step. That avoids multi-hour backward jumps
+    that make ``journalctl --since`` unreliable for later tests.
+
     .. code-block:: python
         :caption: Example usage
 
@@ -88,6 +92,39 @@ class ChronyUtils(MultihostUtility[MultihostHost]):
             return f"+ {seconds} seconds"
         return f"- {-seconds} seconds"
 
+    def _epoch(self) -> int:
+        """Return the host's current Unix epoch seconds."""
+        return int(self.host.conn.run("date +%s").stdout.strip())
+
+    def _enable_manual(self) -> None:
+        result = self.host.conn.run(
+            "systemctl restart chronyd && chronyc -a 'manual on' 2>&1",
+            raise_on_error=False,
+        )
+        if result.rc != 0:
+            pytest.skip(f"chronyd not running or manual mode failed: {result.stdout}")
+
+    def _settime(self, offset: str, *, action: str) -> None:
+        """Apply a relative settime while sources stay offline, then leave manual mode."""
+        result = self.host.conn.run(
+            f"chronyc -a -m 'offline' 'manual on' 'settime {offset}' 'makestep' 'manual reset' 2>&1",
+            raise_on_error=False,
+        )
+        if "200 OK" not in result.stdout and result.rc != 0:
+            detail = result.stderr.strip() or result.stdout.strip() or f"rc={result.rc}"
+            raise RuntimeError(f"chrony {action} failed: {detail}")
+
+    def _go_online_and_wait(self) -> None:
+        """
+        Re-enable NTP and wait for a small correction without a hard ``chronyd -q`` step.
+
+        Large one-shot steps after skew tests make journald rotate (``Time jumped
+        backwards``) and break later ``journalctl --since`` asserts.
+        """
+        self.host.conn.run("chronyc -a online 2>&1", raise_on_error=False)
+        # waitsync: max-tries, max-correction (seconds). Soft-fail if chrony is slow.
+        self.host.conn.run("chronyc waitsync 30 1.0 2>&1", raise_on_error=False)
+
     @contextmanager
     def time_skew(self, seconds: int) -> Generator[None, None, None]:
         """
@@ -95,7 +132,8 @@ class ChronyUtils(MultihostUtility[MultihostHost]):
 
         Restarts ``chronyd``, enables manual mode, applies the offset via
         ``chronyc settime``, then yields for the ``with`` body. On exit (normal or
-        exception), the saved time is restored and NTP is re-synced.
+        exception), the opposite offset is applied while chrony stays offline, then
+        NTP is re-enabled and ``waitsync`` is used instead of ``chronyd -q``.
 
         :param seconds: Signed offset in seconds (forward if non-negative, backward
             if negative; e.g. ``86400`` for one day forward, ``-3600`` for one hour back).
@@ -108,34 +146,28 @@ class ChronyUtils(MultihostUtility[MultihostHost]):
         :raises RuntimeError: If the ``settime`` batch fails once manual mode is on.
         """
         offset = self._offset_from_seconds(seconds)
-        result = self.host.conn.run("date '+%a %b %d %H:%M:%S'")
-        saved_time = result.stdout.strip()
+        restore_offset = self._offset_from_seconds(-seconds)
+        saved_epoch = self._epoch()
 
-        result = self.host.conn.run(
-            "systemctl restart chronyd && chronyc -a 'manual on' 2>&1",
-            raise_on_error=False,
-        )
-        if result.rc != 0:
-            pytest.skip(f"chronyd not running or manual mode failed: {result.stdout}")
+        self._enable_manual()
 
         try:
-            result = self.host.conn.run(
-                f"chronyc -a -m 'offline' 'settime {offset}' 'makestep' 'manual reset' 2>&1",
-                raise_on_error=False,
-            )
-            if "200 OK" not in result.stdout and result.rc != 0:
-                detail = result.stderr.strip() or result.stdout.strip() or f"rc={result.rc}"
-                raise RuntimeError(f"chrony settime failed: {detail}")
-
+            self._settime(offset, action="settime")
             yield
         finally:
-            self.host.conn.run(
-                f"chronyc -a -m 'settime {saved_time} + 10 seconds' 'makestep' 'manual reset' 'online' 2>&1",
-                raise_on_error=False,
-            )
-            self.host.conn.run(
-                "systemctl stop chronyd 2>/dev/null;"
-                " chronyd -q 'server clock.redhat.com iburst' 2>/dev/null;"
-                " systemctl start chronyd 2>/dev/null || true",
-                raise_on_error=False,
-            )
+            # Undo the same skew while offline so NTP does not take a multi-hour step
+            # (that makes journald rotate and breaks later journalctl --since checks).
+            try:
+                self._settime(restore_offset, action="restore")
+            except Exception:
+                # Last resort: step to estimated real now (pre-skew epoch + elapsed).
+                now = self._epoch()
+                elapsed = max(0, now - saved_epoch - abs(seconds))
+                delta = (saved_epoch + elapsed) - now
+                self.host.conn.run(
+                    f"chronyc -a -m 'offline' 'manual on' "
+                    f"'settime {self._offset_from_seconds(delta)}' "
+                    f"'makestep' 'manual reset' 2>&1",
+                    raise_on_error=False,
+                )
+            self._go_online_and_wait()
