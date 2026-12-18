@@ -5,13 +5,48 @@ from __future__ import annotations
 from pathlib import PurePosixPath
 from typing import Any
 
-from pytest_mh.conn import ProcessLogLevel
+from pytest_mh.conn import ProcessError, ProcessLogLevel, ProcessTimeoutError
 
 from .base import BaseDomainHost, BaseLinuxHost
 
 __all__ = [
     "IPAHost",
 ]
+
+_DIRSRV_CONTROL_SCRIPT = """
+function stop_dirsrv {
+    timeout 60 systemctl stop dirsrv.target 'dirsrv@*' || true
+    if pgrep -x ns-slapd > /dev/null; then
+        echo "ns-slapd did not exit within 60s, sending SIGKILL" >&2
+        systemctl kill -s SIGKILL 'dirsrv@*' || true
+        for _ in $(seq 10); do
+            pgrep -x ns-slapd > /dev/null || break
+            sleep 1
+        done
+    fi
+    systemctl reset-failed 'dirsrv@*' > /dev/null 2>&1 || true
+    pgrep -x ns-slapd > /dev/null || return 0
+    echo "ERROR: ns-slapd is still running after SIGKILL" >&2
+    ps -o pid,stat,wchan:32,cmd -C ns-slapd >&2 || true
+    return 1
+}
+
+function start_dirsrv {
+    systemctl reset-failed 'dirsrv@*' > /dev/null 2>&1 || true
+    if timeout 180 systemctl start dirsrv.target; then
+        for _ in $(seq 15); do
+            if timeout 5 ldapsearch -x -H ldap://localhost -b '' -s base > /dev/null 2>&1; then
+                return 0
+            fi
+            sleep 2
+        done
+    fi
+    echo "ERROR: Directory Server did not become ready" >&2
+    systemctl status 'dirsrv@*' --no-pager >&2 || true
+    tail -n 50 /var/log/dirsrv/slapd-*/errors >&2 || true
+    return 1
+}
+"""
 
 
 class IPAHost(BaseDomainHost, BaseLinuxHost):
@@ -135,7 +170,8 @@ class IPAHost(BaseDomainHost, BaseLinuxHost):
 
         def _backup():
             return self.conn.run(
-                """
+                _DIRSRV_CONTROL_SCRIPT
+                + """
                 set -x
 
                 function backup {
@@ -148,7 +184,7 @@ class IPAHost(BaseDomainHost, BaseLinuxHost):
 
                 path=`mktemp -d`
 
-                systemctl stop dirsrv.target
+                stop_dirsrv
                 backup /etc/dirsrv "$path/dirsrv-etc"
                 backup /var/lib/dirsrv "$path/dirsrv-lib"
 
@@ -157,7 +193,7 @@ class IPAHost(BaseDomainHost, BaseLinuxHost):
                     backup "$directory" "$path/$(basename "$directory")"
                 done
 
-                systemctl start dirsrv.target
+                start_dirsrv
 
                 backup /etc/krb5.conf "$path/krb5.conf"
                 backup /etc/krb5.keytab "$path/krb5.keytab"
@@ -168,6 +204,7 @@ class IPAHost(BaseDomainHost, BaseLinuxHost):
                 echo $path
                 """,
                 log_level=ProcessLogLevel.Error,
+                timeout=600,
             )
 
         self.logger.info("Creating backup of IPA server")
@@ -190,7 +227,8 @@ class IPAHost(BaseDomainHost, BaseLinuxHost):
 
         def _restore():
             return self.conn.run(
-                f"""
+                _DIRSRV_CONTROL_SCRIPT
+                + f"""
                 set -x
 
                 function restore {{
@@ -202,7 +240,7 @@ class IPAHost(BaseDomainHost, BaseLinuxHost):
 
                 set -e
 
-                systemctl stop dirsrv.target
+                stop_dirsrv
 
                 # Restore the BDB mmap files from the same snapshot as the database.
                 # Dropping them can lose pages that have not reached the database files.
@@ -215,7 +253,7 @@ class IPAHost(BaseDomainHost, BaseLinuxHost):
 
                 restore "{backup_path}/dirsrv-etc" /etc/dirsrv
                 restore "{backup_path}/dirsrv-lib" /var/lib/dirsrv
-                systemctl start dirsrv.target
+                start_dirsrv
 
                 rm --force --recursive /etc/sssd /var/lib/sss /var/log/sssd
                 restore "{backup_path}/krb5.conf" /etc/krb5.conf
@@ -223,11 +261,20 @@ class IPAHost(BaseDomainHost, BaseLinuxHost):
                 restore "{backup_path}/config" /etc/sssd
                 restore "{backup_path}/logs" /var/log/sssd
                 restore "{backup_path}/lib" /var/lib/sss
+
+                timeout 60 systemctl restart krb5kdc kadmin
                 """,
                 log_level=ProcessLogLevel.Error,
+                timeout=600,
             )
 
         backup_path = str(backup_data)
         self.logger.info(f"Restoring IPA server from {backup_path}")
-        _restore()
+
+        try:
+            _restore()
+        except (ProcessError, ProcessTimeoutError) as error:
+            self.logger.warning(f"Restore failed, retrying: {error}")
+            _restore()
+
         self.svc.restart("sssd.service")
