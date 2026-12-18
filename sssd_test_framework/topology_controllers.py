@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import re
 import textwrap
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 from pytest_mh import BackupTopologyController
 from pytest_mh.conn import ProcessResult
@@ -37,6 +39,16 @@ class ProvisionedBackupTopologyController(BackupTopologyController[SSSDMultihost
     Provide basic restore functionality for topologies.
     """
 
+    CLIENT_IDENTITY_FILES = ("/etc/resolv.conf", "/etc/hostname", "/etc/hosts")
+    """
+    Client files that end up rewritten when the client is enrolled into a
+    domain (by the topology controller, the enrollment tools or the tests)
+    and that must be restored to their pre-setup content when the topology
+    setup fails, so that the client keeps resolving the hosts of the other
+    topologies (e.g. ``/etc/resolv.conf`` may be left pointing only at the
+    domain controller, which does not serve the other test domains).
+    """
+
     def __init__(self) -> None:
         super().__init__()
 
@@ -65,6 +77,140 @@ class ProvisionedBackupTopologyController(BackupTopologyController[SSSDMultihost
             return
 
         super().teardown()
+
+    def backup_client_identity(self, client: ClientHost) -> str:
+        """
+        Back up client identity files and return the running hostname.
+
+        The files listed in :attr:`CLIENT_IDENTITY_FILES` are backed up with
+        :meth:`LinuxFileSystem.backup` so that they can be restored to their
+        current content by :meth:`restore_client_identity` if the topology
+        setup fails. This must be called before the setup changes anything
+        on the client: the rollback of the file system backups runs when the
+        topology is torn down, which is too late for the topologies that are
+        set up later in the same test session.
+
+        :param client: Client host.
+        :type client: ClientHost
+        :return: Running hostname of the client.
+        :rtype: str
+        """
+        for path in self.CLIENT_IDENTITY_FILES:
+            client.fs.backup(path)
+
+        return client.conn.run("hostname").stdout.strip()
+
+    def restore_client_identity(self, client: ClientHost, hostname: str) -> None:
+        """
+        Restore client identity files backed up by :meth:`backup_client_identity`.
+
+        The files are restored to their pre-setup content, the running
+        hostname is set back to ``hostname`` (restoring ``/etc/hostname``
+        does not change the running hostname) and it is verified that the
+        client resolves the hosts of the other topologies again. This makes
+        a failed topology setup leave the client able to resolve and enroll
+        into other domains, instead of leaving it enrolled in (or pointing
+        at) the domain that failed to enroll it.
+
+        Only the client identity is restored here. Other setup changes,
+        such as the installed CA certificate or a partially created machine
+        account, are reverted by the topology teardown (the file system
+        backups rollback) or by the host restore that the topology
+        controller runs on error.
+
+        :param client: Client host.
+        :type client: ClientHost
+        :param hostname: Running hostname to restore, as returned by
+            :meth:`backup_client_identity`.
+        :type hostname: str
+        :raises RuntimeError: If the client state cannot be fully restored.
+        """
+        errors: list[str] = []
+
+        for path in self.CLIENT_IDENTITY_FILES:
+            try:
+                if not client.fs.restore(path):
+                    errors.append(f"Backup of {path} was not found")
+            except Exception as e:
+                errors.append(f"Unable to restore {path}: {e}")
+
+        if hostname:
+            self.logger.info(f"Restoring running hostname to {hostname}")
+            try:
+                client.conn.run(f"hostname {hostname}")
+            except Exception as e:
+                errors.append(f"Unable to restore running hostname to '{hostname}': {e}")
+        else:
+            errors.append("Running hostname of the client was not captured, it cannot be restored")
+
+        # The client must resolve the hosts of the other topologies again,
+        # otherwise every following topology in this session fails on name
+        # resolution (e.g. kinit "Cannot contact any KDC" in another realm).
+        hosts = self._hosts_outside_topology()
+        if hosts:
+            self.logger.info(f"Checking that {client.hostname} resolves: {', '.join(hosts)}")
+
+        unresolvable = []
+        for host in hosts:
+            result = client.conn.run(f"getent hosts {host}", raise_on_error=False)
+            if result.rc != 0 or not result.stdout.strip():
+                unresolvable.append(host)
+
+        if unresolvable:
+            errors.append(f"Unable to resolve hosts of other topologies: {', '.join(unresolvable)}")
+
+        if errors:
+            raise RuntimeError(f"Unable to restore {client.hostname} to its pre-topology state: " + "; ".join(errors))
+
+    def _hosts_outside_topology(self) -> list[str]:
+        """
+        Return hostnames of all configured hosts that are not part of this topology.
+
+        :return: Sorted list of hostnames.
+        :rtype: list[str]
+        """
+        in_topology = {host.hostname for host in self.hosts}
+        hostnames = {
+            host.hostname
+            for domain in self.multihost.domains
+            for host in domain.hosts
+            if host.hostname not in in_topology
+        }
+        return sorted(hostnames)
+
+    @contextmanager
+    def client_identity_restored_on_error(self, client: ClientHost, hostname: str) -> Iterator[None]:
+        """
+        Restore the client identity files if the wrapped block fails.
+
+        Use around the part of topology setup that changes the client
+        identity or enrolls the client into a domain: when the block raises,
+        :meth:`restore_client_identity` runs (restoring the identity files,
+        the running hostname and verifying that the hosts of the other
+        topologies are resolvable again) and the original exception is
+        propagated. If the client cannot be restored, a RuntimeError naming
+        both the setup failure and the restore failure is raised instead.
+
+        :param client: Client host.
+        :type client: ClientHost
+        :param hostname: Running hostname to restore, as returned by
+            :meth:`backup_client_identity`.
+        :type hostname: str
+        """
+        try:
+            yield
+        except Exception as exc:
+            try:
+                self.restore_client_identity(client, hostname)
+            except Exception as restore_error:
+                # Name the setup failure in the error: the unrestorable client
+                # is the more severe finding, but the original error is the
+                # reason the setup failed and must stay visible for triage.
+                raise RuntimeError(
+                    f"Topology setup failed ({exc}) and the client could not be restored to its pre-topology "
+                    f"state: {restore_error}"
+                ) from exc
+            raise
 
     def join_domain(self, client: ClientHost, provider: IPAHost | ADHost | SambaHost):
         """
@@ -103,9 +249,23 @@ class ProvisionedBackupTopologyController(BackupTopologyController[SSSDMultihost
             self.logger.info(f"Running realm join failed with:\n{result.stdout}\n{result.stderr}")
             self.logger.info("Trying uninstall and join again.")
             if isinstance(provider, (IPAHost)):
-                client.conn.exec(["ipa-client-install", "--uninstall", "-U"])
+                result = client.conn.exec(["ipa-client-install", "--uninstall", "-U"], raise_on_error=False)
             else:
-                client.conn.exec(["realm", "leave", "--unattended", provider.domain], input=provider.adminpw)
+                result = client.conn.exec(
+                    ["realm", "leave", "--unattended", provider.domain],
+                    input=provider.adminpw,
+                    raise_on_error=False,
+                )
+            if result.rc != 0:
+                # The uninstall is a best-effort cleanup before the second
+                # join attempt, it must not abort the retry when it fails
+                # (e.g. realm leave fails with "Couldn't find a matching
+                # realm" when the first join failed before changing
+                # anything). The second join is what decides whether the
+                # setup succeeded or failed.
+                self.logger.info(
+                    f"Uninstall failed, continuing with the second join:\n{result.stdout}\n{result.stderr}"
+                )
             client.conn.exec(["realm", "join", provider.domain], input=provider.adminpw)
 
         if isinstance(provider, (ADHost)):
@@ -191,33 +351,32 @@ class IPATopologyController(ProvisionedBackupTopologyController):
 
     @BackupTopologyController.restore_vanilla_on_error
     def topology_setup(self, client: ClientHost, ipa: IPAHost) -> None:
-        short_hostname = client.conn.run("hostname").stdout.split(".")[0].strip()
-        hostname = f"{short_hostname}.{ipa.domain}"
-        client.fs.backup("/etc/hostname")
-        client.fs.backup("/etc/hosts")
-        client.conn.run(f"echo {hostname} > /etc/hostname")
-        client.fs.write("/etc/hosts", client.fs.read("/etc/hosts").replace("client.test", hostname))
+        running_hostname = self.backup_client_identity(client)
 
-        # Change client hostname to match the domain
-        self.logger.info(f"Changing hostname to {hostname}")
-        client.conn.run(f"hostname {hostname}")
+        with self.client_identity_restored_on_error(client, running_hostname):
+            short_hostname = running_hostname.split(".")[0].strip()
+            hostname = f"{short_hostname}.{ipa.domain}"
+            client.conn.run(f"echo {hostname} > /etc/hostname")
+            client.fs.write("/etc/hosts", client.fs.read("/etc/hosts").replace("client.test", hostname))
 
-        client.fs.backup("/etc/resolv.conf")
+            # Change client hostname to match the domain
+            self.logger.info(f"Changing hostname to {hostname}")
+            client.conn.run(f"hostname {hostname}")
 
-        # Install the provider CA certificate on the client.
-        openssl = OpenSSLUtils(client, client.fs)
-        if not client.fs.exists("/etc/pki/ca-trust/source/anchors/ipa-ca.crt"):
-            openssl.install_ca_cert(ipa.fs.read("/etc/ipa/ca.crt"), name="ipa-ca.crt")
+            # Install the provider CA certificate on the client.
+            openssl = OpenSSLUtils(client, client.fs)
+            if not client.fs.exists("/etc/pki/ca-trust/source/anchors/ipa-ca.crt"):
+                openssl.install_ca_cert(ipa.fs.read("/etc/ipa/ca.crt"), name="ipa-ca.crt")
 
-        if self.provisioned:
-            self.logger.info(f"Topology '{self.name}' is already provisioned")
-            return
+            if self.provisioned:
+                self.logger.info(f"Topology '{self.name}' is already provisioned")
+                return
 
-        # Join IPA domain
-        self.join_domain(client, ipa)
+            # Join IPA domain
+            self.join_domain(client, ipa)
 
-        # Backup so we can restore to this state after each test
-        super().topology_setup()
+            # Backup so we can restore to this state after each test
+            super().topology_setup()
 
 
 class ADTopologyController(ProvisionedBackupTopologyController):
@@ -227,47 +386,49 @@ class ADTopologyController(ProvisionedBackupTopologyController):
 
     @BackupTopologyController.restore_vanilla_on_error
     def topology_setup(self, client: ClientHost, provider: ADHost | SambaHost) -> None:
-        short_hostname = client.conn.run("hostname").stdout.split(".")[0].strip()
-        hostname = f"{short_hostname}.{provider.domain}"
-        client.fs.backup("/etc/hostname")
-        client.conn.run(f"echo {hostname} > /etc/hostname")
+        running_hostname = self.backup_client_identity(client)
 
-        # Change client hostname to match the domain
-        self.logger.info(f"Changing hostname to {hostname}")
-        client.conn.run(f"hostname {hostname}")
+        with self.client_identity_restored_on_error(client, running_hostname):
+            short_hostname = running_hostname.split(".")[0].strip()
+            hostname = f"{short_hostname}.{provider.domain}"
+            client.conn.run(f"echo {hostname} > /etc/hostname")
 
-        # Workaround, downstream CI resets resolv.conf pointing to invalid servers.
-        if isinstance(provider, SambaHost):
-            if "127.0.0.1" not in provider.fs.read("/etc/resolv.conf"):
-                provider.fs.backup("/etc/resolv.conf")
-                provider.fs.write("/etc/resolv.conf", f"search {provider.domain}\nnameserver 127.0.0.1\n\n")
+            # Change client hostname to match the domain
+            self.logger.info(f"Changing hostname to {hostname}")
+            client.conn.run(f"hostname {hostname}")
 
-        # Install the provider CA certificate on the client.
-        openssl = OpenSSLUtils(client, client.fs)
-        if isinstance(provider, SambaHost):
-            if not client.fs.exists("/etc/pki/ca-trust/source/anchors/samba-ca.crt"):
-                ca_cert_path = provider.config.get("ca_cert_path", "/var/data/certs/ca.crt")
-                if provider.fs.exists(ca_cert_path):
-                    openssl.install_ca_cert(provider.fs.read(ca_cert_path), name="samba-ca.crt")
-        elif isinstance(provider, ADHost):
-            if not client.fs.exists("/etc/pki/ca-trust/source/anchors/ad-ca.crt"):
-                try:
-                    openssl.install_ca_cert(provider.get_ca_cert(), name="ad-ca.crt")
-                except RuntimeError:
+            # Workaround, downstream CI resets resolv.conf pointing to invalid servers.
+            if isinstance(provider, SambaHost):
+                if "127.0.0.1" not in provider.fs.read("/etc/resolv.conf"):
+                    provider.fs.backup("/etc/resolv.conf")
+                    provider.fs.write("/etc/resolv.conf", f"search {provider.domain}\nnameserver 127.0.0.1\n\n")
+
+            # Install the provider CA certificate on the client.
+            openssl = OpenSSLUtils(client, client.fs)
+            if isinstance(provider, SambaHost):
+                if not client.fs.exists("/etc/pki/ca-trust/source/anchors/samba-ca.crt"):
+                    ca_cert_path = provider.config.get("ca_cert_path", "/var/data/certs/ca.crt")
+                    if provider.fs.exists(ca_cert_path):
+                        openssl.install_ca_cert(provider.fs.read(ca_cert_path), name="samba-ca.crt")
+            elif isinstance(provider, ADHost):
+                if not client.fs.exists("/etc/pki/ca-trust/source/anchors/ad-ca.crt"):
                     try:
-                        openssl.install_ca_cert_from_server(provider.hostname, name="ad-ca.crt")
-                    except Exception as e:
-                        self.logger.warning(f"Unable to install AD CA certificate on {client.hostname}: {e}")
+                        openssl.install_ca_cert(provider.get_ca_cert(), name="ad-ca.crt")
+                    except RuntimeError:
+                        try:
+                            openssl.install_ca_cert_from_server(provider.hostname, name="ad-ca.crt")
+                        except Exception as e:
+                            self.logger.warning(f"Unable to install AD CA certificate on {client.hostname}: {e}")
 
-        if self.provisioned:
-            self.logger.info(f"Topology '{self.name}' is already provisioned")
-            return
+            if self.provisioned:
+                self.logger.info(f"Topology '{self.name}' is already provisioned")
+                return
 
-        # Join AD/Samba domain
-        self.join_domain(client, provider)
+            # Join AD/Samba domain
+            self.join_domain(client, provider)
 
-        # Backup so we can restore to this state after each test
-        super().topology_setup()
+            # Backup so we can restore to this state after each test
+            super().topology_setup()
 
 
 class ADForestTopologyController(ProvisionedBackupTopologyController):
@@ -309,31 +470,33 @@ class IPATrustADTopologyController(ProvisionedBackupTopologyController):
 
     @BackupTopologyController.restore_vanilla_on_error
     def topology_setup(self, client: ClientHost, ipa: IPAHost, trusted: ADHost | SambaHost) -> None:
-        short_hostname = client.conn.run("hostname").stdout.split(".")[0].strip()
-        hostname = f"{short_hostname}.{ipa.domain}"
-        client.fs.backup("/etc/hostname")
-        client.conn.run(f"echo {hostname} > /etc/hostname")
+        running_hostname = self.backup_client_identity(client)
 
-        # Change client hostname to match the domain
-        self.logger.info(f"Changing hostname to {hostname}")
-        client.conn.run(f"hostname {hostname}")
+        with self.client_identity_restored_on_error(client, running_hostname):
+            short_hostname = running_hostname.split(".")[0].strip()
+            hostname = f"{short_hostname}.{ipa.domain}"
+            client.conn.run(f"echo {hostname} > /etc/hostname")
 
-        if self.provisioned:
-            self.logger.info(f"Topology '{self.name}' is already provisioned")
-            return
+            # Change client hostname to match the domain
+            self.logger.info(f"Changing hostname to {hostname}")
+            client.conn.run(f"hostname {hostname}")
 
-        # Create trust
-        self.logger.info(f"Establishing trust between {ipa.domain} and {trusted.domain}")
-        ipa.kinit()
-        self.trust_add(ipa, trusted)
+            if self.provisioned:
+                self.logger.info(f"Topology '{self.name}' is already provisioned")
+                return
 
-        # Do not enroll client into IPA domain if it is already joined
-        if "ipa" not in self.multihost.provisioned_topologies:
-            # Join IPA domain
-            self.join_domain(client, ipa)
+            # Create trust
+            self.logger.info(f"Establishing trust between {ipa.domain} and {trusted.domain}")
+            ipa.kinit()
+            self.trust_add(ipa, trusted)
 
-        # Backup so we can restore to this state after each test
-        super().topology_setup()
+            # Do not enroll client into IPA domain if it is already joined
+            if "ipa" not in self.multihost.provisioned_topologies:
+                # Join IPA domain
+                self.join_domain(client, ipa)
+
+            # Backup so we can restore to this state after each test
+            super().topology_setup()
 
     # If this command is run on freshly started containers, it is possible the IPA is not yet
     # fully ready to create the trust. It takes a while for it to start working.
@@ -380,39 +543,42 @@ class GDMTopologyController(ProvisionedBackupTopologyController):
 
     @BackupTopologyController.restore_vanilla_on_error
     def topology_setup(self, client: ClientHost, ipa: IPAHost, keycloak: KeycloakHost) -> None:
-        short_hostname = client.conn.run("hostname").stdout.split(".")[0].strip()
-        hostname = f"{short_hostname}.{keycloak.domain}"
+        running_hostname = self.backup_client_identity(client)
 
-        # Change client hostname to match the domain
-        self.logger.info(f"Changing hostname to {hostname}")
-        client.conn.run(f"hostname {hostname}")
+        with self.client_identity_restored_on_error(client, running_hostname):
+            short_hostname = running_hostname.split(".")[0].strip()
+            hostname = f"{short_hostname}.{keycloak.domain}"
 
-        if "gdm" not in client.features or not client.features["gdm"]:
-            self.logger.info(f"Topology '{self.name}' setup skipped because gdm feature not found on client")
-            return
+            # Change client hostname to match the domain
+            self.logger.info(f"Changing hostname to {hostname}")
+            client.conn.run(f"hostname {hostname}")
 
-        if self.provisioned:
-            self.logger.info(f"Topology '{self.name}' is already provisioned")
-            return
+            if "gdm" not in client.features or not client.features["gdm"]:
+                self.logger.info(f"Topology '{self.name}' setup skipped because gdm feature not found on client")
+                return
 
-        self.logger.info(f"Enrolling IPA server {ipa.hostname} into {keycloak.hostname} by creating an IdP client")
+            if self.provisioned:
+                self.logger.info(f"Topology '{self.name}' is already provisioned")
+                return
 
-        # Join IPA domain
-        self.join_domain(client, ipa)
+            self.logger.info(f"Enrolling IPA server {ipa.hostname} into {keycloak.hostname} by creating an IdP client")
 
-        # Create an IdP client
-        keycloak.kclogin()
-        keycloak.create_client("ipa_oidc_client", "IPA_Secret123")
+            # Join IPA domain
+            self.join_domain(client, ipa)
 
-        ipa.kinit()
-        ipa.conn.run(
-            f"ipa idp-add keycloak --provider keycloak --base-url {keycloak.hostname}:8443/auth "
-            "--org master --client-id ipa_oidc_client --secret",
-            input="IPA_Secret123",
-        )
+            # Create an IdP client
+            keycloak.kclogin()
+            keycloak.create_client("ipa_oidc_client", "IPA_Secret123")
 
-        # Backup so we can restore to this state after each test
-        super().topology_setup()
+            ipa.kinit()
+            ipa.conn.run(
+                f"ipa idp-add keycloak --provider keycloak --base-url {keycloak.hostname}:8443/auth "
+                "--org master --client-id ipa_oidc_client --secret",
+                input="IPA_Secret123",
+            )
+
+            # Backup so we can restore to this state after each test
+            super().topology_setup()
 
     def topology_teardown(self, client: ClientHost, ipa: IPAHost, keycloak: KeycloakHost) -> None:
         if "gdm" not in client.features or not client.features["gdm"]:
