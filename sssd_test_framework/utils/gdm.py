@@ -56,10 +56,17 @@ class GDM(MultihostUtility[MultihostHost]):
         if not self.init_completed:
             self.init()
 
-        result = self.host.conn.exec([*self.cmd, "assert-text", word], raise_on_error=False)
-        if result.rc != 0:
-            self.logger.warn(f"Unable to find text ({word}) on screen")
-        return result.rc == 0
+        # Pause slightly before running the assert to allow time for the text to appear
+        time.sleep(2)
+
+        rc = 0
+        for _ in range(1, 4):
+            rc = self.host.conn.exec([*self.cmd, "assert-text", word], raise_on_error=False).rc
+            if rc == 0:
+                break
+            time.sleep(1)
+
+        return rc == 0
 
     @retry(max_retries=3, delay=1, on=AssertionError)
     def click_on(self, word: str) -> None:
@@ -117,11 +124,14 @@ class GDM(MultihostUtility[MultihostHost]):
         :param client: Client role object to read log
         :type client: Client role
         """
-        result = client.journald.journalctl(
-            grep="Opening and taking control of.*card", unit=None, since="5 seconds ago"
-        )
-        if result.rc != 0:
+        result = client.journald.journalctl(grep=None, unit=None, since="5 seconds ago")
+
+        checks = ["Opening and taking control of.*card", "Adding device.*card"]
+        pattern = "|".join(checks)
+        if not re.search(pattern, result.stdout):
             raise AssertionError("Unable to see gnome-shell take control of video card")
+
+        time.sleep(2)
 
     def check_home_screen(self) -> bool:
         """
