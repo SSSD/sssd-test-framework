@@ -109,6 +109,9 @@ class AuthenticationUtils(MultihostUtility[MultihostHost]):
         """
         super().__init__(host)
 
+        self.fs: LinuxFileSystem = fs
+        """File system utils."""
+
         self.su: SUAuthenticationUtils = SUAuthenticationUtils(host, fs)
         """
         Test authentication and authorization via su.
@@ -224,7 +227,7 @@ class AuthenticationUtils(MultihostUtility[MultihostHost]):
         :return: Kerberos authentication object.
         :rtype: KerberosAuthenticationUtils
         """
-        return KerberosAuthenticationUtils(self.host, ssh)
+        return KerberosAuthenticationUtils(self.host, self.fs, ssh)
 
 
 class SUAuthenticationUtils(MultihostUtility[MultihostHost]):
@@ -1818,17 +1821,36 @@ class KerberosAuthenticationUtils(MultihostUtility[MultihostHost]):
     Methods for testing Kerberos authentication and KCM.
     """
 
-    def __init__(self, host: MultihostHost, ssh: Connection | None = None) -> None:
+    def __init__(self, host: MultihostHost, fs: LinuxFileSystem | None = None, ssh: Connection | None = None) -> None:
         """
         :param host: Multihost host.
         :type host: MultihostHost
+        :param fs: File system utils, created on demand if not given, defaults to None.
+        :type fs: LinuxFileSystem | None, optional
         :param ssh: SSH client for the target user, defaults to None
         :type ssh: Connection | None, optional
         """
         super().__init__(host)
 
+        self.__fs: LinuxFileSystem | None = fs
+
         self.conn: Connection = ssh if ssh is not None else host.conn
         """SSH client for the target user."""
+
+    @property
+    def fs(self) -> LinuxFileSystem:
+        """
+        File system utils.
+
+        A file system object created on demand is not managed by the multihost
+        framework, so files backed up through it are not restored automatically
+        when the test is finished. Pass the file system object of a role to
+        get the full backup and restore support.
+        """
+        if self.__fs is None:
+            self.__fs = LinuxFileSystem(self.host)
+
+        return self.__fs
 
     def kinit(
         self, principal: str, *, password: str, realm: str | None = None, args: list[str] | None = None
@@ -2156,40 +2178,65 @@ class KerberosAuthenticationUtils(MultihostUtility[MultihostHost]):
 
     def ktutil_create_mixed_keytab(
         self,
-        wrong_principal: str,
-        valid_keytab: str,
+        wrong_principal: str | list[str],
+        valid_keytab: str | None,
         output_keytab: str,
         password: str = "Secret123",
         *,
+        install_as: str | None = None,
         raise_on_error: bool = True,
     ) -> ProcessResult:
         """
-        Create keytab with wrong principal first, then entries from valid keytab.
+        Create a keytab from password entries and optionally an existing one.
 
-        BZ 805281: Uses ktutil to add a password-based entry (wrong realm) first,
-        then merge with an existing keytab. Tests that SSSD selects the correct
-        principal when multiple realms exist in one keytab.
+        The password entries hold keys that do not match the KDC, which makes
+        the helper useful for testing which keytab entry SSSD selects.
 
-        :param wrong_principal: Principal to add first (e.g. nfs/host@TEST.EXAMPLE.COM)
-        :param valid_keytab: Path to keytab with correct principal
-        :param output_keytab: Path for the combined keytab output
-        :param password: Password for addent -password, defaults to "Secret123"
+        .. code-block:: python
+            :caption: Example
+
+            client.auth.kerberos().ktutil_create_mixed_keytab(
+                wrong_principal="nfs/client.test@OTHER.TEST",
+                valid_keytab="/etc/krb5.keytab",
+                output_keytab="/tmp/mixed.keytab",
+            )
+
+        :param wrong_principal: Principal or principals to add, in the keytab entry order
+        :param valid_keytab: Keytab to merge entries from, None to add no entries
+        :param output_keytab: Path for the created keytab
+        :param password: Password for the password entries, defaults to "Secret123"
+        :param install_as: Install the created keytab at this path, the original
+            one is restored when the test finishes, defaults to None
         :param raise_on_error: Raise on failure, defaults to True
         :return: Process result from expect
         """
-        return self.host.conn.expect(
-            f"""
-            spawn ktutil
-            expect "ktutil:  "
-            send "addent -password -p {wrong_principal} -k 3 -e rc4-hmac\\r"
-            expect "Password: *"
-            send "{password}\\r"
-            send "rkt {valid_keytab}\\r"
-            send "wkt {output_keytab}\\r"
-            expect eof
-            """,
-            raise_on_error=raise_on_error,
-        )
+        if isinstance(wrong_principal, str):
+            wrong_principal = [wrong_principal]
+
+        script = ["spawn ktutil", 'expect "ktutil:  "']
+        for kvno, principal in enumerate(wrong_principal, start=3):
+            script += [
+                f'send "addent -password -p {principal} -k {kvno} -e aes256-cts-hmac-sha1-96\\r"',
+                'expect "Password: *"',
+                f'send "{password}\\r"',
+                'expect "ktutil:  "',
+            ]
+        if valid_keytab is not None:
+            script += [f'send "rkt {valid_keytab}\\r"', 'expect "ktutil:  "']
+        script += [f'send "wkt {output_keytab}\\r"', 'expect "ktutil:  "', 'send "q\\r"', "expect eof"]
+
+        result = self.host.conn.expect("\n".join(script), raise_on_error=raise_on_error)
+
+        if install_as is not None:
+            self.fs.backup(install_as)
+            self.host.conn.run(
+                f"cp {output_keytab} {install_as} && chmod 600 {install_as} "
+                f"&& chown root:root {install_as} && restorecon -F {install_as}; "
+                f"rm -f {output_keytab}",
+                raise_on_error=False,
+            )
+
+        return result
 
     def ktutil_create_keytab(
         self,
