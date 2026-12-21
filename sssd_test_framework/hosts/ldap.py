@@ -51,6 +51,10 @@ class LDAPHost(BaseLDAPDomainHost, BaseLinuxHost):
         self._ldap_cert_dir = self.config.get("ldap_cert_dir", "/var/data/certs")
         self._additional_instances: dict[str, AdditionalInstance] = {}
         self.__additional_conns: dict[str, ReconnectLDAPObject] = {}
+        self.extra_naming_contexts: set[str] = set()
+        """Additional naming contexts created for tests (multi-suffix rootDSE)."""
+        self.extra_naming_backends: dict[str, str] = {}
+        """Map of extra naming-context suffix to 389ds backend name."""
 
         # Additional client configuration
         self.client.setdefault("id_provider", "ldap")
@@ -449,9 +453,12 @@ class LDAPHost(BaseLDAPDomainHost, BaseLinuxHost):
         """
         Backup all directory server data.
 
-        Full backup of ``cn=config`` and default naming context is performed.
-        This is done by simple LDAP search on given base dn and remembering the
-        contents. The operation is usually very fast.
+        Full backup of ``cn=config`` (base only) and the default naming context
+        is performed for the primary instance. Additional instances created via
+        :func:`create_additional_instance` are backed up separately.
+
+        Extra naming contexts created by tests are outside this snapshot and are
+        removed explicitly in :func:`restore`.
 
         :return: Backup data.
         :rtype: Any
@@ -511,11 +518,10 @@ class LDAPHost(BaseLDAPDomainHost, BaseLinuxHost):
         """
         Restore directory server data.
 
-        Current directory server content in ``cn=config`` and default naming
-        context is modified to its original data. This is done by computing a
-        difference between original data obtained by :func:`backup` and then
-        calling add, delete and modify operations to convert current state to
-        the original state. This operation is usually very fast.
+        Current directory server content in ``cn=config`` (base) and the default
+        naming context is modified to its original data. Extra naming contexts /
+        backends created during a test are torn down separately — mapping-tree
+        and ldbm config under ``cn=config`` are not diff-restored.
 
         :return: Backup data.
         :rtype: Any
@@ -527,6 +533,10 @@ class LDAPHost(BaseLDAPDomainHost, BaseLinuxHost):
 
         if not isinstance(backup_data, dict):
             raise TypeError(f"Expected dict, got {type(backup_data)}")
+
+        # Extra backends/suffixes are outside the default naming-context backup
+        # scope. Tear them down so later tests are not polluted.
+        self._cleanup_extra_naming_contexts()
 
         for name, instance_backup in backup_data.items():
             if name == self.DEFAULT_INSTANCE:
@@ -575,6 +585,42 @@ class LDAPHost(BaseLDAPDomainHost, BaseLinuxHost):
             # Add back records that were deleted
             if dn not in data:
                 conn.add_s(dn, list(attrs.items()))
+
+    def _cleanup_extra_naming_contexts(self) -> None:
+        """
+        Remove extra backends/suffixes created by tests.
+
+        Backup/restore only covers the primary naming context and ``cn=config``
+        base. Diffing mapping-tree / ldbm entries under ``cn=config`` hits 389ds
+        schema constraints (``UNWILLING_TO_PERFORM``), so leftovers are removed
+        with ``ldapdelete`` / ``dsconf`` instead.
+        """
+        bind = f'-D "{self.binddn}" -w "{self.bindpw}"'
+        # Include the common test suffix as a safety net for interrupted cleanups.
+        suffixes = set(self.extra_naming_contexts) | {"dc=other,dc=test"}
+        be_names = set(self.extra_naming_backends.values()) | {"otherRoot"}
+
+        for suffix in suffixes:
+            mapping_dn = f'cn="{suffix}",cn=mapping tree,cn=config'
+            self.conn.run(
+                f"ldapdelete -x {bind} -H ldap://localhost -r '{suffix}' || true\n"
+                f"ldapdelete -x {bind} -H ldap://localhost '{mapping_dn}' || true\n"
+                f'dsconf -j -D "{self.binddn}" -w "{self.bindpw}" ldap://localhost '
+                f'mappingtree delete "{suffix}" || true\n',
+                raise_on_error=False,
+            )
+
+        for be_name in be_names:
+            backend_dn = f"cn={be_name},cn=ldbm database,cn=plugins,cn=config"
+            self.conn.run(
+                f"ldapdelete -x {bind} -H ldap://localhost '{backend_dn}' || true\n"
+                f'dsconf -j -D "{self.binddn}" -w "{self.bindpw}" ldap://localhost '
+                f'backend delete "{be_name}" --do-it || true\n',
+                raise_on_error=False,
+            )
+
+        self.extra_naming_contexts.clear()
+        self.extra_naming_backends.clear()
 
     def __filter_modlist(self, dn: str, modlist: list) -> list:
         """
