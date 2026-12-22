@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import Callable
+from typing import Callable, Mapping
 
 import pytest
 from pytest_mh import MultihostItemData, Topology
 
 from sssd_test_framework.topology import KnownTopology, KnownTopologyGroup
 
-from .misc import to_list_of_strings
+from .misc import RhelVersionKey, select_rhel_minimum, to_list_of_strings
 from .roles.base import BaseRole
 
 
@@ -80,6 +80,91 @@ def require_sssd_version(
     Prefer :func:`require_package_version` when gating on other packages.
     """
     return require_package_version(version, package="sssd", distro_shortnames=distro_shortnames)
+
+
+def require_package_version_by_rhel(
+    versions: Mapping[RhelVersionKey, str],
+    package: str = "sssd",
+    *,
+    distro_shortnames: tuple[str, ...] | list[str] | None = ("rhel",),
+    missing_stream: str = "run",
+) -> Callable[..., bool]:
+    """
+    Build a ``@pytest.mark.require`` condition with a **per-RHEL-stream** floor.
+
+    Use this when the same fix shipped as different NVRs on RHEL 7/8/9/10 (and
+    optionally per minor). A single :func:`require_sssd_version` cannot express
+    that.
+
+    Example (CVE fix with different Fixed-in builds per major)::
+
+        from sssd_test_framework.markers import require_sssd_version_by_rhel
+
+        @pytest.mark.require(
+            require_sssd_version_by_rhel({
+                7: "1.16.5-10",
+                8: "2.9.4-5",
+                9: "2.9.9-3",
+                10: "2.12.0-3",
+                # optional z-stream override:
+                (8, 4): "2.4.0-9",
+            }),
+            "Needs CVE fix NVR for this RHEL stream",
+        )
+        def test_example(client):
+            ...
+
+    On non-matching distros (CentOS upstream PRCI, Fedora, …) the check is
+    skipped and the test runs, same as :func:`require_package_version`.
+
+    :param versions: Map of RHEL major (``7``/``8``/``9``/``10``) or
+        ``(major, minor)`` to the minimum package NVR for that stream.
+    :param package: Package name (default: ``sssd``).
+    :param distro_shortnames: Distros that enforce the gate (default: RHEL).
+    :param missing_stream: When the host stream is not in ``versions``:
+        ``\"run\"`` (default) lets the test run; ``\"skip\"`` fails the
+        require check so the test is skipped.
+    """
+    if missing_stream not in ("run", "skip"):
+        raise ValueError("missing_stream must be 'run' or 'skip'")
+
+    def _check(client) -> bool:
+        host = client.host
+        if distro_shortnames is not None and host.distro_shortname not in distro_shortnames:
+            return True
+
+        minimum = select_rhel_minimum(versions, host.distro_major, host.distro_minor)
+        if minimum is None:
+            return missing_stream == "run"
+
+        return host.package_version_at_least(
+            minimum,
+            package=package,
+            distro_shortnames=None,  # already filtered to target distro above
+        )
+
+    return _check
+
+
+def require_sssd_version_by_rhel(
+    versions: Mapping[RhelVersionKey, str],
+    *,
+    distro_shortnames: tuple[str, ...] | list[str] | None = ("rhel",),
+    missing_stream: str = "run",
+) -> Callable[..., bool]:
+    """
+    Convenience wrapper for
+    :func:`require_package_version_by_rhel` with ``package=\"sssd\"``.
+
+    Keys are RHEL majors (``7``, ``8``, ``9``, ``10``) and optional
+    ``(major, minor)`` overrides for z-streams.
+    """
+    return require_package_version_by_rhel(
+        versions,
+        package="sssd",
+        distro_shortnames=distro_shortnames,
+        missing_stream=missing_stream,
+    )
 
 
 def builtwith(item: pytest.Function, requirements: dict[str, str], **kwargs: BaseRole):

@@ -7,7 +7,7 @@ import itertools
 import re
 from functools import wraps
 from time import sleep
-from typing import Any, Callable, ParamSpec, TypeVar
+from typing import Any, Callable, Mapping, ParamSpec, TypeVar
 
 
 def attrs_parse(lines: list[str], attrs: list[str] | None = None) -> dict[str, list[str]]:
@@ -415,3 +415,32 @@ def parse_package_version(version: str) -> dict[str, Any]:
         "update": int(match.group(5)) if match.group(5) else 0,
         "release": match.group(6) if match.group(6) else "",
     }
+
+
+# RHEL stream key: major (7/8/9/10) or (major, minor) for z-stream overrides.
+RhelVersionKey = int | tuple[int, int]
+
+
+def select_rhel_minimum(
+    versions: Mapping[RhelVersionKey, str],
+    major: int,
+    minor: int,
+) -> str | None:
+    """
+    Pick the minimum package version for a RHEL host from a stream map.
+
+    Lookup order:
+
+    1. Exact ``(major, minor)`` (e.g. ``(9, 8)`` for rhel-9.8.z)
+    2. Major only (e.g. ``9`` for any RHEL 9)
+    3. ``None`` if the stream is not listed
+
+    :param versions: Map of RHEL major or ``(major, minor)`` to NVR floor.
+    :param major: Host major version (``distro_major``).
+    :param minor: Host minor version (``distro_minor``).
+    :return: Minimum version string, or ``None`` when unmapped.
+    """
+    exact = versions.get((major, minor))
+    if exact is not None:
+        return exact
+    return versions.get(major)
