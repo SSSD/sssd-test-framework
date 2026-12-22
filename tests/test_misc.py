@@ -20,6 +20,7 @@ from sssd_test_framework.misc import (
     parse_package_version,
     retry,
     seconds_to_timespan,
+    select_rhel_minimum,
     to_list,
     to_list_of_strings,
     to_list_without_none,
@@ -536,3 +537,63 @@ def test_package_version_ordering(installed, minimum, expected_ge):
     installed_t = _package_version_tuple(parse_package_version(installed))
     minimum_t = _package_version_tuple(parse_package_version(minimum))
     assert (installed_t >= minimum_t) is expected_ge
+
+
+@pytest.mark.parametrize(
+    "major,minor,expected",
+    [
+        (9, 9, "2.9.9-3"),  # major-only match
+        (10, 3, "2.12.0-3"),
+        (8, 4, "2.4.0-9"),  # exact (major, minor) wins over major
+        (8, 10, "2.9.4-5"),  # falls back to major 8
+        (7, 9, "1.16.5-10"),
+        (11, 0, None),  # unmapped stream
+    ],
+)
+def test_select_rhel_minimum(major, minor, expected):
+    versions = {
+        7: "1.16.5-10",
+        8: "2.9.4-5",
+        9: "2.9.9-3",
+        10: "2.12.0-3",
+        (8, 4): "2.4.0-9",
+    }
+    assert select_rhel_minimum(versions, major, minor) == expected
+
+
+def test_require_sssd_version_by_rhel_logic__per_major():
+    """Exercise the same lookup + compare path as require_sssd_version_by_rhel."""
+    versions = {8: "2.9.4-5", 9: "2.9.9-3", 10: "2.12.0-3"}
+
+    def meets(shortname, major, minor, installed):
+        if shortname != "rhel":
+            return True
+        minimum = select_rhel_minimum(versions, major, minor)
+        if minimum is None:
+            return True
+        installed_t = _package_version_tuple(parse_package_version(installed))
+        minimum_t = _package_version_tuple(parse_package_version(minimum))
+        return installed_t >= minimum_t
+
+    assert meets("rhel", 9, 9, "2.9.9-3.el9") is True
+    assert meets("rhel", 9, 9, "2.9.9-2.el9") is False
+    assert meets("rhel", 10, 3, "2.13.1-2.el10") is True
+    assert meets("rhel", 10, 2, "2.12.0-2.el10_2") is False
+    assert meets("centos", 10, 0, "2.0.0") is True
+
+
+def test_require_sssd_version_by_rhel_logic__minor_override_and_missing():
+    versions = {8: "2.9.4-5", (8, 4): "2.4.0-9"}
+
+    def meets(major, minor, installed, missing_stream="run"):
+        minimum = select_rhel_minimum(versions, major, minor)
+        if minimum is None:
+            return missing_stream == "run"
+        installed_t = _package_version_tuple(parse_package_version(installed))
+        minimum_t = _package_version_tuple(parse_package_version(minimum))
+        return installed_t >= minimum_t
+
+    assert meets(8, 4, "2.4.0-9.el8_4.5") is True
+    assert meets(8, 4, "2.4.0-8.el8_4") is False
+    assert meets(11, 0, "1.0.0", missing_stream="run") is True
+    assert meets(11, 0, "1.0.0", missing_stream="skip") is False
