@@ -772,7 +772,9 @@ class SSSDUtils(MultihostUtility[MultihostHost]):
             return self.config
 
         sections = ["sssd", "autofs", "ifp", "kcm", "nss", "pac", "pam", "ssh", "sudo"]
-        sections += [section for section in cfg.keys() if section.startswith("domain/")]
+        # Subdomain sections (domain/parent/subdomain) allow only a limited
+        # set of options that does not include debug_level, skip them.
+        sections += [section for section in cfg.keys() if section.startswith("domain/") and section.count("/") == 1]
 
         for section in sections:
             cfg.setdefault(section, {})
