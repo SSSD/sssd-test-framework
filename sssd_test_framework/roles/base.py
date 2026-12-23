@@ -22,6 +22,7 @@ from ..hosts.base import BaseHost, BaseLDAPDomainHost
 from ..utils.authentication import AuthenticationUtils
 from ..utils.authselect import AuthselectUtils
 from ..utils.chrony import ChronyUtils
+from ..utils.kdcinfo import KdcInfoUtils
 from ..utils.ldap import LDAPUtils
 from ..utils.network import NetworkUtils
 from ..utils.sshd import SSHDUtils
@@ -184,6 +185,11 @@ class BaseLinuxRole(BaseRole[HostType]):
         self.net: NetworkUtils = NetworkUtils(self.host, self.fs)
         """
         Network tools interface.
+        """
+
+        self.kdcinfo: KdcInfoUtils = KdcInfoUtils(self.host, self.fs)
+        """
+        Kdcinfo file management.
         """
 
         self.auth: AuthenticationUtils = AuthenticationUtils(self.host, self.fs)
