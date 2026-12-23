@@ -415,3 +415,19 @@ def parse_package_version(version: str) -> dict[str, Any]:
         "update": int(match.group(5)) if match.group(5) else 0,
         "release": match.group(6) if match.group(6) else "",
     }
+
+
+def realm_mixed_case(realm: str) -> str:
+    """
+    Get the realm with the first character in upper case and the rest in lower case.
+
+    :param realm: Kerberos realm.
+    :type realm: str
+    :raises ValueError: If the realm is shorter than two characters.
+    :return: Mixed-case realm.
+    :rtype: str
+    """
+    if len(realm) < 2:
+        raise ValueError(f"Expected multi-character realm, got {realm!r}")
+
+    return realm[0].upper() + realm[1:].lower()

@@ -18,6 +18,7 @@ from sssd_test_framework.misc import (
     ip_version,
     parse_ldif,
     parse_package_version,
+    realm_mixed_case,
     retry,
     seconds_to_timespan,
     to_list,
@@ -536,3 +537,15 @@ def test_package_version_ordering(installed, minimum, expected_ge):
     installed_t = _package_version_tuple(parse_package_version(installed))
     minimum_t = _package_version_tuple(parse_package_version(minimum))
     assert (installed_t >= minimum_t) is expected_ge
+
+
+def test_realm_mixed_case():
+    assert realm_mixed_case("IPA.EXAMPLE.TEST") == "Ipa.example.test"
+    assert realm_mixed_case("test") == "Test"
+    assert realm_mixed_case("TEST") == "Test"
+
+
+@pytest.mark.parametrize("realm", ["", "T", "1"])
+def test_realm_mixed_case__invalid(realm):
+    with pytest.raises(ValueError):
+        realm_mixed_case(realm)
